@@ -37,6 +37,11 @@ pub struct WryNavigationDelegateIvars {
   pub download_delegate: Option<Retained<WryDownloadDelegate>>,
   pub on_page_load_handler: Option<Box<dyn Fn(PageLoadEvent)>>,
   pub on_web_content_process_terminate_handler: Option<Box<dyn Fn()>>,
+  // SparcleHQ: last time we auto-reloaded this webview after its WebContent
+  // process terminated, to throttle a page that crashes its process on every
+  // load (see web_content_process_did_terminate). MainThreadOnly delegate, so a
+  // Cell is sufficient — never touched off the main thread.
+  pub auto_reload_last: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 define_class!(
@@ -151,6 +156,7 @@ impl WryNavigationDelegate {
         download_delegate,
         on_page_load_handler,
         on_web_content_process_terminate_handler,
+        auto_reload_last: std::cell::Cell::new(None),
       });
 
     unsafe { msg_send![super(delegate), init] }

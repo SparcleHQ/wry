@@ -106,11 +106,33 @@ pub(crate) fn navigation_policy_response(
 
 pub(crate) fn web_content_process_did_terminate(
   this: &WryNavigationDelegate,
-  _webview: &WKWebView,
+  webview: &WKWebView,
 ) {
   if let Some(on_web_content_process_terminate) =
     &this.ivars().on_web_content_process_terminate_handler
   {
     on_web_content_process_terminate();
+    return;
+  }
+
+  // SparcleHQ patch: when the WebContent process dies the view goes BLACK and
+  // stays dead — upstream wry does nothing here without a handler, leaving a
+  // blank tab the user can only escape by quitting. Auto-recover the WebKit way:
+  // reload, which spins up a fresh content process and re-fetches the last URL.
+  // Throttle to at most once per few seconds per webview so a page that reliably
+  // crashes its process can't spin a tight reload loop and peg the CPU.
+  const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+  let now = std::time::Instant::now();
+  let recent = this
+    .ivars()
+    .auto_reload_last
+    .get()
+    .is_some_and(|last| now.duration_since(last) < MIN_INTERVAL);
+  if recent {
+    return;
+  }
+  this.ivars().auto_reload_last.set(Some(now));
+  unsafe {
+    webview.reload();
   }
 }
