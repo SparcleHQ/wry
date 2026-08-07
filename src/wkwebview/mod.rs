@@ -1346,8 +1346,20 @@ r#"Object.defineProperty(window, 'ipc', {
 }
 
 pub fn url_from_webview(webview: &WKWebView) -> Result<String> {
-  let url_obj = unsafe { webview.URL().unwrap() };
-  let absolute_url = unsafe { url_obj.absoluteString().unwrap() };
+  // `WKWebView.URL` is nil whenever the view has no committed URL: a cold
+  // webview before its first commit, a failed provisional navigation, or —
+  // most importantly — after the WebContent process terminates (a "black"
+  // tab). Unwrapping nil here panics on the event-loop thread while the
+  // runtime's webview-map mutex is held, poisoning it and bricking every
+  // later webview op (navigate/close/bounds) with PoisonError, so the dead
+  // tab can never be closed. Degrade to an Err instead; all callers already
+  // handle it. (SparcleHQ patch — https://github.com/SparcleHQ/wry)
+  let Some(url_obj) = (unsafe { webview.URL() }) else {
+    return Err(Error::MessageSender);
+  };
+  let Some(absolute_url) = (unsafe { url_obj.absoluteString() }) else {
+    return Err(Error::MessageSender);
+  };
 
   let bytes = {
     let bytes: *const c_char = absolute_url.UTF8String();
