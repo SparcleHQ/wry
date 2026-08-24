@@ -8,7 +8,7 @@ use std::{cell::RefCell, ptr::null_mut, rc::Rc};
 use block2::Block;
 #[cfg(target_os = "macos")]
 use objc2::DefinedClass;
-use objc2::{define_class, msg_send, rc::Retained, runtime::NSObject, MainThreadOnly};
+use objc2::{define_class, msg_send, rc::Retained, runtime::NSObject, ClassType, MainThreadOnly};
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindowDelegate};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
@@ -105,20 +105,40 @@ define_class!(
       handler: &block2::Block<dyn Fn(*const NSArray<NSURL>)>,
     ) {
       unsafe {
-        if let Some(mtm) = MainThreadMarker::new() {
-          let open_panel = NSOpenPanel::openPanel(mtm);
-          open_panel.setCanChooseFiles(true);
-          let allow_multi = open_panel_params.allowsMultipleSelection();
-          open_panel.setAllowsMultipleSelection(allow_multi);
-          let allow_dir = open_panel_params.allowsDirectories();
-          open_panel.setCanChooseDirectories(allow_dir);
-          let ok: NSModalResponse = open_panel.runModal();
-          if ok == NSModalResponseOK {
-            let url = open_panel.URLs();
-            (*handler).call((Retained::as_ptr(&url),));
-          } else {
-            (*handler).call((null_mut(),));
-          }
+        // The completion handler is NOT optional: WebKit holds the file input in a
+        // pending state until it is called exactly once. Every early return below
+        // therefore reports "no files chosen" rather than simply returning, which
+        // would leave the page's <input type="file"> wedged for the tab's lifetime.
+        let Some(_mtm) = MainThreadMarker::new() else {
+          (*handler).call((null_mut(),));
+          return;
+        };
+        // `NSOpenPanel::openPanel` is bound as returning a non-null Retained, so a
+        // nil return makes objc2 panic — and a panic here unwinds into WebKit's
+        // Objective-C frames, which aborts the whole application. AppKit really can
+        // hand back nil (the panel is vended by com.apple.appkit.xpc.
+        // openAndSavePanelService, so a broken or unavailable connection to that
+        // service surfaces exactly this way, and it is observed on long-running
+        // processes). A file input on any web page must never be able to take the
+        // host app down, so ask for an Option and treat nil as a cancelled picker:
+        // the user sees the upload do nothing instead of losing the app.
+        let open_panel: Option<Retained<NSOpenPanel>> =
+          msg_send![NSOpenPanel::class(), openPanel];
+        let Some(open_panel) = open_panel else {
+          (*handler).call((null_mut(),));
+          return;
+        };
+        open_panel.setCanChooseFiles(true);
+        let allow_multi = open_panel_params.allowsMultipleSelection();
+        open_panel.setAllowsMultipleSelection(allow_multi);
+        let allow_dir = open_panel_params.allowsDirectories();
+        open_panel.setCanChooseDirectories(allow_dir);
+        let ok: NSModalResponse = open_panel.runModal();
+        if ok == NSModalResponseOK {
+          let url = open_panel.URLs();
+          (*handler).call((Retained::as_ptr(&url),));
+        } else {
+          (*handler).call((null_mut(),));
         }
       }
     }
