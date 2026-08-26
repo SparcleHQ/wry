@@ -123,11 +123,45 @@ define_class!(
         // processes). A file input on any web page must never be able to take the
         // host app down, so ask for an Option and treat nil as a cancelled picker:
         // the user sees the upload do nothing instead of losing the app.
-        let open_panel: Option<Retained<NSOpenPanel>> =
-          msg_send![NSOpenPanel::class(), openPanel];
-        let Some(open_panel) = open_panel else {
-          (*handler).call((null_mut(),));
-          return;
+        //
+        // CONSTRUCT ONCE, REUSE FOREVER. The nil guard above covers a vendor that
+        // ANSWERS with nothing. It does not cover a vendor that does not answer at
+        // all — and that is the failure actually observed in the field (Bolt
+        // 0.1.159, 2026-08-26): `+[NSOpenPanel openPanel]` parks in
+        // `-[NSSavePanel _initBridgeAndStuff]` → `-[HIRunLoopSemaphore wait:]`
+        // forever, 1407 of 1526 samples at 0% CPU, and every later file input in
+        // that process hangs the same way. Guarding the nil RETURN turned a rare
+        // abort into a permanent beachball; it did not remove the dependency.
+        //
+        // The wedge is in CONSTRUCTION, so stop constructing per click. An
+        // NSOpenPanel is reusable — every per-invocation setting is applied below,
+        // after the cache is consulted — so one panel obtained while the vendor is
+        // healthy serves the rest of the process. This delegate is MainThreadOnly
+        // and NSOpenPanel is main-thread-only, so a thread-local is the right
+        // lifetime and needs no lock.
+        //
+        // HONEST LIMIT: this cannot save a process whose vendor is ALREADY bad
+        // before the first picker is ever opened — the first construction is still
+        // a construction. It removes every construction after that, which is the
+        // observed shape (a process that worked for hours and then stopped). A
+        // host app that wants full cover should warm this early, while the vendor
+        // is known good.
+        thread_local! {
+          static CACHED_PANEL: RefCell<Option<Retained<NSOpenPanel>>> = RefCell::new(None);
+        }
+        let cached = CACHED_PANEL.with(|c| c.borrow().clone());
+        let open_panel = match cached {
+          Some(panel) => panel,
+          None => {
+            let fresh: Option<Retained<NSOpenPanel>> =
+              msg_send![NSOpenPanel::class(), openPanel];
+            let Some(fresh) = fresh else {
+              (*handler).call((null_mut(),));
+              return;
+            };
+            CACHED_PANEL.with(|c| *c.borrow_mut() = Some(fresh.clone()));
+            fresh
+          }
         };
         open_panel.setCanChooseFiles(true);
         let allow_multi = open_panel_params.allowsMultipleSelection();
