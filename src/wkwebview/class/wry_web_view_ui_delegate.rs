@@ -12,6 +12,55 @@ use objc2::{define_class, msg_send, rc::Retained, runtime::NSObject, ClassType, 
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindowDelegate};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
+
+/// The one cached `NSOpenPanel`, hoisted to module scope so it can be warmed
+/// BEFORE WebKit ever asks for it. Main-thread only, hence `thread_local!`.
+#[cfg(target_os = "macos")]
+thread_local! {
+  static CACHED_PANEL: RefCell<Option<Retained<NSOpenPanel>>> = RefCell::new(None);
+}
+
+/// Construct the file panel now, while the vendor is known good.
+///
+/// WHY THIS EXISTS. `run_file_upload_panel` is called by WebKit SYNCHRONOUSLY on
+/// the main thread, and it must call the completion handler exactly once or the
+/// page's `<input type="file">` stays pending. Every path in there answers the
+/// handler — except one: `+[NSOpenPanel openPanel]` itself can never return.
+/// It is vended by `com.apple.appkit.xpc.openAndSavePanelService`, and when that
+/// service does not answer, construction parks in `-[NSSavePanel init]` forever.
+/// No return means no handler call, and that single unanswered request disables
+/// file inputs for the WHOLE web process.
+///
+/// Measured on a shipped app, 2026-08-29: after such a wedge the main thread
+/// recovers and the vendor process is GONE, but the picker stays dead — a full
+/// document reload does not clear it, because the pending request lives above the
+/// document. Restarting the app is the only remedy. So the wedge must be
+/// PREVENTED; it cannot be recovered from.
+///
+/// The construct-once cache below removes every construction after the first.
+/// This lets a host warm that first one at a moment of its choosing — during
+/// webview setup, before any WebKit request exists — so that if it ever does
+/// hang, it hangs with NOTHING outstanding, and a restart genuinely fixes it
+/// instead of leaving a silently crippled process.
+///
+/// Idempotent, cheap after the first call, and safe to call on every webview.
+#[cfg(target_os = "macos")]
+pub fn prewarm_file_panel(_mtm: MainThreadMarker) {
+  CACHED_PANEL.with(|c| {
+    if c.borrow().is_some() {
+      return;
+    }
+    // Same nil tolerance as the request path: AppKit really can hand back nil
+    // when the vendor is unavailable, and objc2 would panic on a non-null
+    // binding. A failed warm is not fatal — the request path will simply try
+    // again later, exactly as it does today.
+    let fresh: Option<Retained<NSOpenPanel>> =
+      unsafe { msg_send![NSOpenPanel::class(), openPanel] };
+    if let Some(fresh) = fresh {
+      *c.borrow_mut() = Some(fresh);
+    }
+  });
+}
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSURL};
 
@@ -145,9 +194,9 @@ define_class!(
         // observed shape (a process that worked for hours and then stopped). A
         // host app that wants full cover should warm this early, while the vendor
         // is known good.
-        thread_local! {
-          static CACHED_PANEL: RefCell<Option<Retained<NSOpenPanel>>> = RefCell::new(None);
-        }
+        // CACHED_PANEL now lives at module scope so `prewarm_file_panel` can fill
+        // it before WebKit ever asks. Behaviour here is unchanged: warm hit, or
+        // construct once and cache.
         let cached = CACHED_PANEL.with(|c| c.borrow().clone());
         let open_panel = match cached {
           Some(panel) => panel,

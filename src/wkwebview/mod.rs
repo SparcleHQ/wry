@@ -601,6 +601,30 @@ impl InnerWebView {
       let proto_ui_delegate = ProtocolObject::from_ref(&*ui_delegate);
       webview.setUIDelegate(Some(proto_ui_delegate));
 
+      // WARM THE FILE PANEL WHILE NOTHING IS WAITING ON IT.
+      //
+      // `run_file_upload_panel` must answer WebKit's completion handler exactly
+      // once, or the page's <input type="file"> stays pending forever. It answers
+      // on every path but one: `+[NSOpenPanel openPanel]` can simply never return.
+      // The panel is vended by `com.apple.appkit.xpc.openAndSavePanelService`, and
+      // when that service stops answering, construction parks in
+      // `-[NSSavePanel init]`, the handler is never called, and file inputs die for
+      // the WHOLE web process.
+      //
+      // Measured on a shipped app 2026-08-29, and NOT recoverable: the main thread
+      // comes back, the vendor process exits, and the picker is STILL dead —
+      // a full document reload does not clear it, because the pending request
+      // outlives the document. Only restarting the app clears it.
+      //
+      // So pay that risk HERE, where nothing is outstanding. If the vendor is sick
+      // at this moment we hang during setup: loud, attributable, and genuinely
+      // fixed by a restart. If it is healthy — the overwhelming case — the panel is
+      // cached for the process lifetime and the request path never constructs.
+      //
+      // Idempotent and cheap after the first webview.
+      #[cfg(target_os = "macos")]
+      crate::wkwebview::class::wry_web_view_ui_delegate::prewarm_file_panel(mtm);
+
       // ns window is required for the print operation
       #[cfg(target_os = "macos")]
       {
